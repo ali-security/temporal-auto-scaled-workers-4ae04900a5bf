@@ -1,0 +1,113 @@
+name: seal-build
+
+# Sealed-libraries build: upstream ships no GitHub Actions CI, so this workflow
+# runs the project's own unit tests (Makefile `unit-test`: go test over the
+# packages with tests) and packs the Go module zip as published on proxy.golang.org.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional go test -run selector; empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOFLAGS: -buildvcs=false
+      CGO_ENABLED: "0"
+      MODULE_PATH: go.temporal.io/auto-scaled-workers
+      MODULE_VERSION: v0.0.0-20260407181057-edd947d743d2
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download modules
+        run: go mod download
+
+      - name: Unit tests
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          PKGS=$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...)
+          echo "Test packages:"
+          echo "$PKGS"
+          RUN_ARGS=""
+          if [ -n "$TEST_FILTER" ]; then
+            RUN_ARGS="-run $TEST_FILTER"
+          fi
+          go test -v -count=1 $RUN_ARGS $PKGS 2>&1 | tee test.log
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          PASS=$(awk '/^[[:space:]]*--- PASS/ {n++} END {print n+0}' test.log)
+          FAIL=$(awk '/^[[:space:]]*--- FAIL/ {n++} END {print n+0}' test.log)
+          SKIP=$(awk '/^[[:space:]]*--- SKIP/ {n++} END {print n+0}' test.log)
+          PKGFAIL=$(awk '/^FAIL[[:space:]]/ {n++} END {print n+0}' test.log)
+          echo "Skipped tests (with reasons):"
+          awk '/^[[:space:]]*--- SKIP/ {name=$3; getline r; sub(/^[[:space:]]+/, "", r); print "  SKIP " name ": " r}' test.log
+          echo "TEST SUMMARY: passed=$PASS failed=$FAIL skipped=$SKIP failed_packages=$PKGFAIL"
+          test "$PKGFAIL" -eq 0
+          test "$FAIL" -eq 0
+
+      - name: Build module zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/zipsrc"
+          rm -rf "$SRC"
+          cp -a "$GITHUB_WORKSPACE" "$SRC"
+          rm -rf "$SRC/.git" "$SRC/test.log"
+          rm -f "$SRC/.github/workflows/seal-build.yml"
+          find "$SRC" -depth -type d -empty -delete
+          HELPER="$RUNNER_TEMP/ziphelper"
+          mkdir -p "$HELPER"
+          cd "$HELPER"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+              "log"
+              "os"
+
+              "golang.org/x/mod/module"
+              "golang.org/x/mod/zip"
+          )
+
+          func main() {
+              out, err := os.Create(os.Args[3])
+              if err != nil {
+                  log.Fatal(err)
+              }
+              defer out.Close()
+              mv := module.Version{Path: os.Args[1], Version: os.Args[2]}
+              if err := zip.CreateFromDir(out, mv, os.Args[4]); err != nil {
+                  log.Fatal(err)
+              }
+          }
+          EOF
+          GOFLAGS= go mod init ziphelper
+          GOFLAGS= go get golang.org/x/mod@v0.24.0
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          GOFLAGS= go run . "$MODULE_PATH" "$MODULE_VERSION" "$GITHUB_WORKSPACE/dist/$MODULE_VERSION.zip" "$SRC"
+          unzip -l "$GITHUB_WORKSPACE/dist/$MODULE_VERSION.zip" | tail -3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: dist/*.zip
+          if-no-files-found: error
